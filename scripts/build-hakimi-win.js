@@ -125,16 +125,30 @@ function copyDirectoryFiltered(srcDir, destDir, isRoot = true) {
   }
 }
 
+function readReleaseMetaFallback(repoRoot = ROOT) {
+  try {
+    const p = path.join(repoRoot, 'release-meta.json');
+    if (!fs.existsSync(p)) return {};
+    const parsed = JSON.parse(fs.readFileSync(p, 'utf8'));
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
 function getRepoGitCommit(repoRoot = ROOT) {
   try {
-    return execFileSync('git', ['-C', repoRoot, 'rev-parse', 'HEAD'], {
+    const sha = execFileSync('git', ['-C', repoRoot, 'rev-parse', 'HEAD'], {
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'ignore'],
       timeout: 3000,
     }).trim();
-  } catch {
-    return null;
-  }
+    if (sha) return sha;
+  } catch {}
+  const fallback = readReleaseMetaFallback(repoRoot);
+  return typeof fallback.hakimiCommit === 'string' && /^[0-9a-f]{40}$/i.test(fallback.hakimiCommit.trim())
+    ? fallback.hakimiCommit.trim()
+    : null;
 }
 
 function getRepoGithubRemoteInfo(repoRoot = ROOT) {
@@ -150,15 +164,23 @@ function getRepoGithubRemoteInfo(repoRoot = ROOT) {
       timeout: 3000,
     }).trim();
     const m = remoteUrl.match(/github\.com[:/]([^/]+)\/([^/.]+?)(?:\.git)?$/i);
-    if (!m) return {};
+    if (m) {
+      return {
+        githubOwner: m[1],
+        githubRepo: m[2],
+        githubBranch: branch || 'main',
+      };
+    }
+  } catch {}
+  const fallback = readReleaseMetaFallback(repoRoot);
+  if (fallback.githubOwner && fallback.githubRepo) {
     return {
-      githubOwner: m[1],
-      githubRepo: m[2],
-      githubBranch: branch || 'main',
+      githubOwner: String(fallback.githubOwner),
+      githubRepo: String(fallback.githubRepo),
+      githubBranch: String(fallback.githubBranch || 'main'),
     };
-  } catch {
-    return {};
   }
+  return {};
 }
 
 function getRepoPackageVersion(repoRoot = ROOT) {

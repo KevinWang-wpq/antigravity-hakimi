@@ -977,13 +977,14 @@ function findRunningTargetPids(targetAppPath, mode = 'all', options = {}) {
     try {
       if (fs.existsSync(resolvedApp)) normRoot = fs.realpathSync(resolvedApp);
     } catch {}
+    const toNormSlash = (p) => path.resolve(String(p)).replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
     const prefixes = new Set([
-      resolvedApp.replace(/[\\/]+$/, '').toLowerCase() + '\\',
-      normRoot.replace(/[\\/]+$/, '').toLowerCase() + '\\',
+      toNormSlash(resolvedApp) + '/',
+      toNormSlash(normRoot) + '/',
     ]);
     const mainExecs = new Set([
-      path.join(resolvedApp, 'Antigravity.exe').toLowerCase(),
-      path.join(normRoot, 'Antigravity.exe').toLowerCase(),
+      toNormSlash(path.join(resolvedApp, 'Antigravity.exe')),
+      toNormSlash(path.join(normRoot, 'Antigravity.exe')),
     ]);
     let rows = [];
     try {
@@ -994,7 +995,7 @@ function findRunningTargetPids(targetAppPath, mode = 'all', options = {}) {
     const pids = [];
     for (const row of rows) {
       if (selfPids.has(row.pid)) continue;
-      const exeLower = row.executablePath ? path.resolve(row.executablePath).toLowerCase() : '';
+      const exeLower = row.executablePath ? toNormSlash(row.executablePath) : '';
       if (!exeLower) continue;
       const isMain = mainExecs.has(exeLower);
       let isUnderApp = false;
