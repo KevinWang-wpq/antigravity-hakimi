@@ -5,6 +5,7 @@ const assert = require('node:assert/strict');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+const vm = require('vm');
 
 const ROOT = path.resolve(__dirname, '..');
 const asarEngine = require(path.join(ROOT, 'payload', 'dist', 'asar-engine'));
@@ -13,8 +14,10 @@ const upgradeHelper = require(path.join(ROOT, 'payload', 'dist', 'hakimi-upgrade
 const coldHelper = require(path.join(ROOT, 'payload', 'dist', 'meter-account-cold-helper'));
 const enhance = require(path.join(ROOT, 'payload', 'dist', 'meter-enhance'));
 const switcher = require(path.join(ROOT, 'payload', 'dist', 'meter-account-switcher'));
+const shellRunner = require(path.join(ROOT, 'payload', 'dist', 'meter-shell-runner'));
 const builder = require(path.join(ROOT, 'payload', 'dist', 'hakimi-builder'));
 const updaterMod = require(path.join(ROOT, 'payload', 'dist', 'hakimi-updater'));
+const { buildRenderer } = require(path.join(ROOT, 'scripts', 'build-renderer'));
 const buildWin = require(path.join(ROOT, 'scripts', 'build-hakimi-win'));
 const doctor = require(path.join(ROOT, 'scripts', 'doctor'));
 
@@ -874,5 +877,537 @@ test('packPngFramesToIco and buildWindowsIconAssets produce valid multi-size ICO
   });
 });
 
+test('Windows shell runner routes PowerShell/CMD/GitBash, detects host restarts, and launches external terminal via wt or start', () => {
+  // 1. Shell resolution on win32 by language and command heuristics
+  const psRes = shellRunner.resolveLoginShell({
+    platform: 'win32',
+    language: 'powershell',
+    powershellBin: 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe',
+  });
+  assert.equal(psRes.kind, 'powershell');
+  const psArgs = psRes.argsFor('Write-Output "你好"');
+  assert.ok(psArgs.includes('-EncodedCommand'));
+  const decodedPs = Buffer.from(psArgs[psArgs.length - 1], 'base64').toString('utf16le');
+  assert.ok(decodedPs.includes('UTF8Encoding'));
+  assert.ok(decodedPs.includes('Write-Output "你好"'));
 
+  const cmdRes = shellRunner.resolveLoginShell({
+    platform: 'win32',
+    language: 'cmd',
+    env: { ComSpec: 'C:\\Windows\\System32\\cmd.exe' },
+  });
+  assert.equal(cmdRes.kind, 'cmd');
+  assert.ok(cmdRes.argsFor('dir').join(' ').includes('chcp 65001'));
 
+  const bashRes = shellRunner.resolveLoginShell({
+    platform: 'win32',
+    language: 'bash',
+    gitBashBin: 'C:\\Program Files\\Git\\bin\\bash.exe',
+  });
+  assert.equal(bashRes.kind, 'git-bash');
+  assert.equal(bashRes.shell, 'C:\\Program Files\\Git\\bin\\bash.exe');
+  assert.deepEqual(bashRes.argsFor('git status'), ['-c', 'git status']);
+
+  const heuristicPs = shellRunner.resolveLoginShell({
+    platform: 'win32',
+    language: 'shell',
+    command: '.\\build-hakimi.ps1 --stage-only',
+    powershellBin: 'powershell.exe',
+  });
+  assert.equal(heuristicPs.kind, 'powershell');
+
+  const multilineFallback = shellRunner.resolveLoginShell({
+    platform: 'win32',
+    language: '',
+    command: 'echo line1\necho line2',
+    powershellBin: 'powershell.exe',
+  });
+  assert.equal(multilineFallback.kind, 'powershell');
+
+  // 2. External terminal launching on win32 (wt.exe preferred, fallback cmd /c start, plus .cmd mode)
+  withTempDir('hakimi-win-ext-term-', (tmp) => {
+    const wtCalls = [];
+    const wtRes = shellRunner.startCodeBlockRun(
+      { command: '.\\build-hakimi.ps1', language: 'powershell', mode: 'auto' },
+      {
+        platform: 'win32',
+        cwd: tmp,
+        cwdSource: 'workspace',
+        tmpDir: tmp,
+        wtBin: 'C:\\Users\\dev\\AppData\\Local\\Microsoft\\WindowsApps\\wt.exe',
+        powershellBin: 'powershell.exe',
+        spawn: (bin, args, opts) => {
+          wtCalls.push({ bin, args, opts });
+          return { unref() {} };
+        },
+      }
+    );
+    assert.equal(wtRes.ok, true);
+    assert.equal(wtRes.mode, 'terminal');
+    assert.ok(wtRes.autoTerminalReason);
+    assert.equal(wtCalls.length, 1);
+    assert.ok(wtCalls[0].bin.endsWith('wt.exe'));
+    assert.equal(wtCalls[0].args[0], '-d');
+    assert.equal(wtCalls[0].args[1], tmp);
+    assert.ok(wtCalls[0].args.includes('-NoExit'));
+    const psFile = wtCalls[0].args[wtCalls[0].args.length - 1];
+    assert.ok(psFile.endsWith('.ps1'));
+    const psContent = fs.readFileSync(psFile, 'utf8');
+    assert.ok(psContent.startsWith('\uFEFF'), 'Windows .ps1 launcher must include UTF-8 BOM for PowerShell 5.1');
+    assert.ok(psContent.includes('.\\build-hakimi.ps1'));
+
+    const startCalls = [];
+    const startRes = shellRunner.launchInExternalTerminal('dir /b', tmp, {
+      platform: 'win32',
+      language: 'cmd',
+      tmpDir: tmp,
+      wtBin: null,
+      env: { ComSpec: 'cmd.exe' },
+      spawn: (bin, args, opts) => {
+        startCalls.push({ bin, args, opts });
+        return { unref() {} };
+      },
+    });
+    assert.equal(startRes.ok, true);
+    assert.equal(startRes.launcher, 'start');
+    assert.ok(startRes.scriptPath.endsWith('.cmd'));
+    assert.equal(startCalls.length, 1);
+    assert.equal(startCalls[0].bin, 'cmd.exe');
+    assert.ok(startCalls[0].args.includes('start'));
+    assert.ok(fs.readFileSync(startRes.scriptPath, 'utf8').includes('chcp 65001'));
+  });
+});
+
+test(
+  'live Windows inline execution streams UTF-8 PowerShell and multiline CMD blocks cleanly',
+  { skip: process.platform !== 'win32' },
+  async () => {
+    await withTempDirAsync('hakimi-win-live-run-', async (tmp) => {
+      // 1. Multi-line PowerShell block with UTF-8 Chinese text and non-zero exit propagation
+      const psEvents = [];
+      const psDone = new Promise((resolve) => {
+        const res = shellRunner.startCodeBlockRun(
+          {
+            command: 'Write-Output "哈基米-UTF8-正常"\nexit 7',
+            language: 'powershell',
+            mode: 'inline',
+          },
+          {
+            cwd: tmp,
+            cwdSource: 'workspace',
+            ownerKey: 'win-live-1',
+            emit: (ev) => {
+              psEvents.push(ev);
+              if (ev.type === 'exit') resolve(ev);
+            },
+          }
+        );
+        assert.equal(res.ok, true);
+      });
+      const psExit = await psDone;
+      assert.equal(psExit.exitCode, 7);
+      const psOut = psEvents.filter((e) => e.type === 'chunk' && e.stream === 'stdout').map((e) => e.text).join('');
+      assert.ok(psOut.includes('哈基米-UTF8-正常'), `Unexpected PowerShell UTF-8 output: ${psOut}`);
+
+      // 2. Multi-line CMD block runs via auto-cleaned temporary .cmd script
+      const cmdEvents = [];
+      const cmdDone = new Promise((resolve) => {
+        const res = shellRunner.startCodeBlockRun(
+          {
+            command: 'echo cmd-line-one\necho cmd-line-two',
+            language: 'cmd',
+            mode: 'inline',
+          },
+          {
+            cwd: tmp,
+            cwdSource: 'workspace',
+            tmpDir: tmp,
+            ownerKey: 'win-live-1',
+            emit: (ev) => {
+              cmdEvents.push(ev);
+              if (ev.type === 'exit') resolve(ev);
+            },
+          }
+        );
+        assert.equal(res.ok, true);
+      });
+      const cmdExit = await cmdDone;
+      assert.equal(cmdExit.exitCode, 0);
+      const cmdOut = cmdEvents.filter((e) => e.type === 'chunk' && e.stream === 'stdout').map((e) => e.text).join('');
+      assert.ok(cmdOut.includes('cmd-line-one') && cmdOut.includes('cmd-line-two'), `Unexpected cmd output: ${cmdOut}`);
+      const leftoverCmd = fs.readdirSync(tmp).filter((f) => f.endsWith('.cmd'));
+      assert.equal(leftoverCmd.length, 0, 'Temporary inline .cmd script must be cleaned up on exit');
+    });
+  }
+);
+
+test('renderer code-block runner recognizes PowerShell/CMD/BAT on Windows, passes language, and shortens C:\\Users paths', async () => {
+  buildRenderer();
+  const coreCode = fs.readFileSync(path.join(ROOT, 'payload', 'dist', 'meter-core.js'), 'utf8');
+  const rendererCode = fs.readFileSync(path.join(ROOT, 'payload', 'dist', 'meter-renderer.js'), 'utf8');
+
+  class TextNode {
+    constructor(v) { this.nodeType = 3; this.nodeValue = String(v ?? ''); this.parentNode = null; this.parentElement = null; }
+  }
+  class El {
+    constructor(tag) {
+      this.tagName = String(tag || 'div').toUpperCase();
+      this.nodeType = 1;
+      this.id = '';
+      this.className = '';
+      this.attributes = new Map();
+      this.childNodes = [];
+      this.parentElement = null;
+      this.parentNode = null;
+      this.hidden = false;
+      this.style = { setProperty() {}, getPropertyValue: () => '', removeProperty() {} };
+      this.listeners = new Map();
+      this._innerHTML = '';
+      this.scrollHeight = 100;
+      this.scrollTop = 0;
+      this.clientHeight = 100;
+      this.classList = {
+        add: (...c) => { this.className = [...new Set([...this.className.split(/\s+/).filter(Boolean), ...c])].join(' '); },
+        remove: (...c) => { this.className = this.className.split(/\s+/).filter((x) => x && !c.includes(x)).join(' '); },
+        contains: (c) => this.className.split(/\s+/).includes(c),
+      };
+    }
+    get children() { return this.childNodes.filter((n) => n.nodeType === 1); }
+    get firstChild() { return this.childNodes[0] || null; }
+    get nextSibling() {
+      const i = this.parentNode ? this.parentNode.childNodes.indexOf(this) : -1;
+      return i >= 0 ? (this.parentNode.childNodes[i + 1] || null) : null;
+    }
+    get isConnected() {
+      for (let c = this; c; c = c.parentNode) if (c === doc.documentElement || c === doc.body) return true;
+      return false;
+    }
+    get textContent() { return this.childNodes.map((c) => (c.nodeType === 3 ? c.nodeValue : c.textContent)).join(''); }
+    set textContent(v) {
+      this.childNodes = [];
+      if (v) this.appendChild(new TextNode(v));
+    }
+    get innerHTML() { return this._innerHTML; }
+    set innerHTML(v) {
+      this._innerHTML = String(v ?? '');
+      this.childNodes = [];
+      for (const m of this._innerHTML.matchAll(/<([a-zA-Z0-9-]+)([^>]*)>([^<]*)/g)) {
+        if (m[1].toLowerCase() === 'style') continue;
+        const c = new El(m[1]);
+        for (const a of m[2].matchAll(/([a-zA-Z0-9_-]+)(?:="([^"]*)")?/g)) {
+          c.setAttribute(a[1], a[2] ?? '');
+          if (a[1] === 'hidden') c.hidden = true;
+        }
+        if (m[3]) c.textContent = m[3];
+        c.parentElement = c.parentNode = this;
+        this.childNodes.push(c);
+      }
+    }
+    getBoundingClientRect() { return { left: 100, top: 100, width: 60, height: 22, right: 160, bottom: 122 }; }
+    hasAttribute(k) { return this.attributes.has(k); }
+    contains(n) { for (let c = n; c; c = c.parentNode) if (c === this) return true; return false; }
+    replaceChildren(...nodes) { this.childNodes = []; nodes.forEach((n) => n && this.appendChild(n)); }
+    setAttribute(k, v) { this.attributes.set(k, String(v)); if (k === 'id') this.id = String(v); if (k === 'class') this.className = String(v); }
+    getAttribute(k) { if (k === 'id' && this.id) return this.id; if (k === 'class' && this.className) return this.className; return this.attributes.has(k) ? this.attributes.get(k) : null; }
+    removeAttribute(k) { this.attributes.delete(k); }
+    appendChild(c) { return this.insertBefore(c, null); }
+    insertBefore(c, ref) {
+      if (!c) return c;
+      if (c.parentNode) c.remove();
+      const idx = ref ? this.childNodes.indexOf(ref) : -1;
+      c.parentElement = c.parentNode = this;
+      if (idx >= 0) this.childNodes.splice(idx, 0, c);
+      else this.childNodes.push(c);
+      return c;
+    }
+    remove() {
+      if (!this.parentNode) return;
+      const i = this.parentNode.childNodes.indexOf(this);
+      if (i >= 0) this.parentNode.childNodes.splice(i, 1);
+      this.parentElement = this.parentNode = null;
+    }
+    addEventListener(t, fn) { if (!this.listeners.has(t)) this.listeners.set(t, new Set()); this.listeners.get(t).add(fn); }
+    removeEventListener(t, fn) { this.listeners.get(t)?.delete(fn); }
+    click() {
+      const evt = { type: 'click', target: this, preventDefault() {}, stopPropagation() {} };
+      for (const fn of [...(this.listeners.get('click') || [])]) fn(evt);
+    }
+    attachShadow() {
+      const sh = new El('shadow-root');
+      sh.getElementById = (id) => sh._walk((n) => n.id === id)[0] || null;
+      return (this.shadowRoot = sh);
+    }
+    _walk(pred, out = []) {
+      for (const c of this.children) { if (pred(c)) out.push(c); c._walk(pred, out); }
+      return out;
+    }
+    _matchOne(sel) {
+      let rem = sel.trim();
+      const idM = rem.match(/^#([a-zA-Z0-9_-]+)/);
+      if (idM) { if (this.id !== idM[1]) return false; rem = rem.slice(idM[0].length); }
+      const tag = rem.match(/^([a-zA-Z0-9_-]+)/);
+      if (tag) { if (this.tagName !== tag[1].toUpperCase()) return false; rem = rem.slice(tag[0].length); }
+      for (const cm of rem.matchAll(/\.([a-zA-Z0-9_-]+)/g)) {
+        if (!this.className.split(/\s+/).includes(cm[1])) return false;
+      }
+      for (const am of rem.matchAll(/\[([a-zA-Z0-9_-]+)(?:([\^*]?=)"([^"]*)")?\]/g)) {
+        const v = this.getAttribute(am[1]);
+        if (am[2] === '=' && v !== am[3]) return false;
+        if (am[2] === '*=' && (typeof v !== 'string' || !v.includes(am[3]))) return false;
+        if (!am[2] && v === null) return false;
+      }
+      return true;
+    }
+    matches(sel) { return String(sel || '').split(',').some((p) => this._matchOne(p)); }
+    closest(sel) { for (let c = this; c; c = c.parentElement) if (c.matches(sel)) return c; return null; }
+    querySelectorAll(sel) { return this._walk((n) => n.matches(sel)); }
+    querySelector(sel) { return this.querySelectorAll(sel)[0] || null; }
+  }
+  const doc = {
+    documentElement: new El('html'),
+    head: new El('head'),
+    body: new El('body'),
+    hidden: false,
+    createElement: (t) => new El(t),
+    createTextNode: (v) => new TextNode(v),
+    getElementById: (id) => doc.documentElement._walk((n) => n.id === id)[0] || null,
+    querySelectorAll: (s) => doc.documentElement.querySelectorAll(s),
+    querySelector: (s) => doc.documentElement.querySelector(s),
+    addEventListener() {},
+    removeEventListener() {},
+  };
+  doc.documentElement.appendChild(doc.head);
+  doc.documentElement.appendChild(doc.body);
+
+  const mkCard = (lang, code) => {
+    const card = new El('div');
+    card.className = 'code-block';
+    const header = new El('div');
+    const lbl = new El('span');
+    lbl.textContent = lang;
+    const copy = new El('button');
+    copy.setAttribute('aria-label', 'Copy code');
+    header.appendChild(lbl);
+    header.appendChild(copy);
+    const pre = new El('pre');
+    const codeEl = new El('code');
+    codeEl.className = `language-${lang}`;
+    codeEl.appendChild(new TextNode(code));
+    pre.appendChild(codeEl);
+    card.appendChild(header);
+    card.appendChild(pre);
+    doc.body.appendChild(card);
+    return card;
+  };
+
+  const psCard = mkCard('powershell', '.\\build-hakimi.ps1 --stage-only');
+  const cmdCard = mkCard('cmd', 'dir /b');
+  const jsonCard = mkCard('json', '{"a":1}');
+
+  const runCalls = [];
+  const ctx = vm.createContext({
+    console, Math, Date, JSON, Map, Set, WeakMap, Promise, URL, URLSearchParams,
+    setTimeout: () => 1, clearTimeout() {}, setInterval: () => 1, clearInterval() {},
+    requestAnimationFrame: (fn) => { fn(); return 1; }, cancelAnimationFrame() {},
+    document: doc,
+    location: { protocol: 'https:', hostname: '127.0.0.1', pathname: '/c/11111111-2222-3333-4444-555555555555', search: '' },
+    navigator: { platform: 'Win32', userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)', clipboard: { writeText() {} } },
+    localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+    MutationObserver: class { observe() {} disconnect() {} },
+    ResizeObserver: class { observe() {} disconnect() {} },
+    fetch: async () => ({ ok: true, json: async () => ({}) }),
+    AbortController: class { constructor() { this.signal = {}; } abort() {} },
+    window: null,
+  });
+  ctx.window = ctx;
+  ctx.globalThis = ctx;
+  ctx.innerWidth = 1280;
+  ctx.innerHeight = 800;
+  ctx.addEventListener = () => {};
+  ctx.removeEventListener = () => {};
+  ctx.contextMeterAPI = {
+    getSettings: async () => ({}),
+    saveSettings: async () => ({ ok: true }),
+    getTokenHistory: async () => ({ ok: true, data: null }),
+    getModulesStatus: async () => ({ ok: true }),
+    getCliUnlockStatus: async () => ({ ok: true }),
+    resolveCodeBlockCwd: async () => ({ ok: true, cwd: 'C:\\Users\\dev\\antigravity-hakimi', cwdSource: 'workspace' }),
+    runCodeBlock: async (payload) => {
+      runCalls.push(payload);
+      return { ok: true, runId: 'win-run-1', mode: 'inline', cwd: 'C:\\Users\\dev\\antigravity-hakimi', cwdSource: 'workspace' };
+    },
+    stopCodeBlockRun: async () => ({ ok: true }),
+    onCodeBlockRunEvent: () => () => {},
+  };
+
+  vm.runInContext(coreCode, ctx);
+  vm.runInContext(rendererCode, ctx);
+  const api = ctx.__AGContextMeter;
+  const count = api.syncCodeBlockRunButtonsForTest();
+  assert.equal(count, 2, 'Both powershell and cmd blocks must mount Run buttons on Windows while json stays excluded');
+  const psBtn = psCard.querySelector('button[data-hakimi-code-run="true"]');
+  const cmdBtn = cmdCard.querySelector('button[data-hakimi-code-run="true"]');
+  assert.ok(psBtn && cmdBtn);
+  assert.equal(jsonCard.querySelector('button[data-hakimi-code-run="true"]'), null);
+
+  psBtn.click();
+  await new Promise((r) => setImmediate(r));
+  assert.equal(runCalls.length, 1);
+  assert.equal(runCalls[0].language, 'powershell');
+  assert.equal(runCalls[0].command, '.\\build-hakimi.ps1 --stage-only');
+  const drawer = psCard.querySelector('[data-hakimi-code-output="true"]');
+  assert.ok(drawer && drawer.textContent.includes('~\\antigravity-hakimi'));
+  api.dispose();
+});
+
+test('Windows Remote SSH read-only Vault cold account switch and VAULT_IDENTITY_MISMATCH guards work with Credential Manager adapter', () => {
+  withTempDir('hakimi-win-ssh-acc-', (dir) => {
+    const stateDir = path.join(dir, 'state');
+    const appDataDir = path.join(dir, 'AppData', 'Roaming');
+    const homeDir = path.join(dir, 'home');
+    const agDir = path.join(homeDir, '.gemini', 'antigravity');
+    const userDataDir = path.join(appDataDir, 'Antigravity');
+    fs.mkdirSync(stateDir, { recursive: true });
+    fs.mkdirSync(agDir, { recursive: true });
+    fs.mkdirSync(userDataDir, { recursive: true });
+
+    const encodeSecret = (obj) =>
+      `go-keyring-base64:${Buffer.from(JSON.stringify(obj), 'utf8').toString('base64')}`;
+
+    const aliceSecret = encodeSecret({
+      id_token_email: 'alice@example.com',
+      token: { refresh_token: 'rt-alice', access_token: 'at-alice' },
+    });
+    const bobSecret = encodeSecret({
+      id_token_email: 'bob@example.com',
+      token: { refresh_token: 'rt-bob', access_token: 'at-bob' },
+    });
+
+    const store = new Map([
+      ['gemini::antigravity', aliceSecret],
+      ['antigravity-hakimi-accounts::alice@example.com', aliceSecret],
+      ['antigravity-hakimi-accounts::bob@example.com', bobSecret],
+      ['antigravity-hakimi-accounts::spoofed@example.com', bobSecret], // intentional mismatch
+    ]);
+    let hasManyCalls = 0;
+    let singleHasCalls = 0;
+    let getCalls = 0;
+    const kc = {
+      has(svc, acc) {
+        singleHasCalls++;
+        return store.has(`${svc}::${acc}`);
+      },
+      hasMany(svc, accs) {
+        hasManyCalls++;
+        const out = {};
+        for (const a of accs) out[a] = store.has(`${svc}::${a}`);
+        return out;
+      },
+      get(svc, acc) {
+        getCalls++;
+        return store.get(`${svc}::${acc}`) || null;
+      },
+      set(svc, acc, val) {
+        store.set(`${svc}::${acc}`, val);
+        return true;
+      },
+      delete(svc, acc) {
+        return store.delete(`${svc}::${acc}`);
+      },
+    };
+
+    coldHelper.saveProfilesRegistry(
+      {
+        version: 1,
+        profiles: [
+          { id: 'alice@example.com', email: 'alice@example.com', label: '主力', tierName: 'Google AI Pro' },
+          { id: 'bob@example.com', email: 'bob@example.com', label: '备用', tierName: 'Google AI Ultra 20x' },
+          { id: 'spoofed@example.com', email: 'spoofed@example.com', label: '异常', tierName: '' },
+        ],
+      },
+      { stateDir }
+    );
+
+    // 1. Remote SSH status uses batched hasMany on win32 with zero plaintext reads
+    const remoteSt = switcher.getRemoteAccountsStatus({
+      platform: 'win32',
+      stateDir,
+      keychain: kc,
+      remoteHostId: 'a1b2c3d4e5f6',
+      remoteLabel: 'dev-linux',
+      currentEmail: 'alice@example.com',
+      currentTierName: 'Google AI Pro',
+    });
+    assert.equal(remoteSt.ok, true);
+    assert.equal(remoteSt.supported, true);
+    assert.equal(remoteSt.scope, 'ssh');
+    assert.equal(hasManyCalls, 1, 'Windows Remote SSH status must batch Vault existence checks via hasMany');
+    assert.equal(singleHasCalls, 0);
+    assert.equal(getCalls, 0, 'Remote SSH status refresh must not read plaintext secrets');
+    assert.equal(remoteSt.profiles.filter((p) => p.vaultPresent).length, 3);
+
+    // 2. Prepare Remote SSH switch payload unwraps Windows Credential Manager secret cleanly
+    const prepOk = switcher.prepareRemoteSwitchAccountPayload(
+      { targetId: 'bob@example.com', currentEmail: 'alice@example.com' },
+      { platform: 'win32', stateDir, keychain: kc }
+    );
+    assert.equal(prepOk.ok, true);
+    assert.ok(prepOk.tokenJsonB64);
+    const decodedRemoteToken = JSON.parse(Buffer.from(prepOk.tokenJsonB64, 'base64').toString('utf8'));
+    assert.equal(decodedRemoteToken.id_token_email, 'bob@example.com');
+    assert.equal(decodedRemoteToken.token.refresh_token, 'rt-bob');
+
+    // 3. Prepare Remote SSH switch aborts on VAULT_IDENTITY_MISMATCH
+    const prepMismatch = switcher.prepareRemoteSwitchAccountPayload(
+      { targetId: 'spoofed@example.com', currentEmail: 'alice@example.com' },
+      { platform: 'win32', stateDir, keychain: kc }
+    );
+    assert.equal(prepMismatch.ok, false);
+    assert.equal(prepMismatch.code, 'VAULT_IDENTITY_MISMATCH');
+
+    // 4. syncRemoteHostOnboardingStorage writes into Windows %APPDATA%\Antigravity\app_storage.ssh-<hostId>.json
+    const syncRes = switcher.syncRemoteHostOnboardingStorage(
+      'a1b2c3d4e5f6',
+      { username: 'bob@example.com', isGcpTos: 'false' },
+      { platform: 'win32', homeDir, env: { APPDATA: appDataDir } }
+    );
+    assert.equal(syncRes.ok, true);
+    assert.equal(syncRes.hostStoragePath, path.join(userDataDir, 'app_storage.ssh-a1b2c3d4e5f6.json'));
+    const writtenHostStorage = JSON.parse(fs.readFileSync(syncRes.hostStoragePath, 'utf8'));
+    assert.equal(writtenHostStorage['agy.onboarding.lastLoginUsername'], 'bob@example.com');
+
+    // 5. Local Windows cold switch aborts on VAULT_IDENTITY_MISMATCH without mutating active slot,
+    //    and cleanupAccountLocalResidue clears stale planStatus in token_usage_archive_v2.json
+    const archivePath = path.join(agDir, 'token_usage_archive_v2.json');
+    fs.writeFileSync(archivePath, JSON.stringify({ planStatus: { email: 'alice@example.com', tierName: 'Pro' }, daily: {} }), 'utf8');
+    const hakimiDir = path.join(dir, 'Hakimi');
+    fs.mkdirSync(hakimiDir, { recursive: true });
+    fs.writeFileSync(path.join(hakimiDir, 'Antigravity.exe'), 'stub', 'utf8');
+
+    const abortRes = coldHelper.executeColdAccountJob(
+      {
+        action: 'switch',
+        targetId: 'spoofed@example.com',
+        appBundlePath: hakimiDir,
+        stateDir,
+        homeDir,
+        userDataDir,
+        currentEmail: 'alice@example.com',
+      },
+      { platform: 'win32', keychain: kc, skipStop: true, relaunch: false, detectAgyCliImpl: () => [] }
+    );
+    assert.equal(abortRes.ok, false);
+    assert.equal(abortRes.code, 'VAULT_IDENTITY_MISMATCH');
+    assert.equal(store.get('gemini::antigravity'), aliceSecret, 'Active Windows credential must remain untouched on mismatch abort');
+
+    const cleanRes = coldHelper.cleanupAccountLocalResidue({
+      platform: 'win32',
+      homeDir,
+      userDataDir,
+      agDir,
+      onboardingTarget: { username: 'bob@example.com', isGcpTos: 'false' },
+    });
+    assert.equal(cleanRes.clearedArchivePlanStatus, true);
+    assert.equal(JSON.parse(fs.readFileSync(archivePath, 'utf8')).planStatus, null);
+  });
+});

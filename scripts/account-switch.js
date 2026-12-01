@@ -53,8 +53,16 @@ function formatStatus(res) {
     `Platform: ${process.platform} (supported=${res.supported})`,
     `Active:   ${res.hasActiveToken ? `${res.activeEmail || '(unknown)'}${res.activeTierName ? ` [${res.activeTierName}]` : ''}${res.currentUnsaved ? ' (未保存)' : ''}` : '未登录'}`,
   ];
+  if (res.keychainLiveMismatch) {
+    lines.push(
+      `Warning:  凭据槽与当前运行会话账号不一致 (会话=${res.liveSessionEmail || 'unknown'}, 凭据=${res.activeEmail || 'unknown'})，已禁止覆盖他人档位`
+    );
+  }
   if (res.agyCliRunning) {
     lines.push(`Warning:  agy CLI 正在运行 (PID: ${res.agyCliPids.join(', ')})，切号将被拦截`);
+  }
+  if (res.lastColdResult && res.lastColdResult.ok === false && res.lastColdResult.error) {
+    lines.push(`LastErr:  ${res.lastColdResult.error}`);
   }
   lines.push('');
   if (!res.profiles || res.profiles.length === 0) {

@@ -18,8 +18,10 @@ jobs:
         run: npm run build:renderer
       - name: Run Windows support & updater tests
         run: node --test test/windows-support.test.js
+      - name: Run cross-platform renderer & feature tests
+        run: node --test test/message-fork.test.js test/model-visibility.test.js test/code-block-runner.test.js test/macos-window-reopen.test.js
       - name: Run syntax, pruning, and zero-outbound-hook guards
-        run: node --test --test-name-pattern="EXCLUDED_SYMBOLS|prun|syntax|zero|payload" test/asar-and-pruning.test.js
+        run: node --test --test-name-pattern="EXCLUDED_SYMBOLS|prun|syntax|zero|payload|singleTilde" test/asar-and-pruning.test.js
       - name: Run cross-platform updater tests
         run: node --test --test-name-pattern="runs standalone|executeColdUpgradeJob|rolls back|sweeps tmp|wraps dist/updater|renderer shows" test/hakimi-updater.test.js
 

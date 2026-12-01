@@ -68,10 +68,19 @@ cd C:\work\github\antigravity-hakimi
   - **速率对比**：按模型与思考档位统计输出速率中位数；
   - **错误诊断**：自动归类常见会话失败原因。
 
-### 3. 左下角模型额度卡片、Effort 速切与全局快捷键
+### 3. 左下角模型额度卡片、模型显示管理、Effort 速切与全局快捷键
 - 停靠在左侧导航栏「设置」正上方，支持展示当前模型**本周额度**与可折叠的 **5 小时额度**，支持一键切换「已用 / 剩余」口径；最小化后缩为紧凑同心圆环。
 - 点击卡片上的 **Effort** 档位控件可快速升降思考深度。
+- **原生模型列表显示 / 隐藏**：在原生模型下拉框标题栏点击齿轮按钮进入 `Show / Hide` 编辑态，可隐藏不常用模型（锁定当前激活模型、`Show all` 一键恢复并自动折叠空分组），隐藏列表跨重启持久化并同步从 `modelNext`/`modelPrev` 快捷键循环中过滤。
 - 点击快捷键图标可自定义全局组合键（如 `Ctrl+Alt+...` 或 `F1–F12`），快速切换常用模型或调节 Effort 档位。
+
+### 4. 消息级 Time-Travel Fork 与 Shell 代码块一键 `▶ 运行`
+- **消息级 Time-Travel Fork**：在每轮回复底部操作栏紧邻「复制」挂载分叉按钮（兼容本机与 Remote SSH）：**单击**从该轮末尾在当前工作区派生新会话并自动按 `[Fork]` / `[Fork 2]` 命名，**`Shift + 点击`** 在新建 Git Worktree 中派生，**右键点击**弹出双项选择菜单。
+- **Shell 代码块一键 `▶ 运行`**：在聊天区 `powershell` / `pwsh` / `ps1` / `cmd` / `bat` / `bash` / `sh` / `shell` / `console` / `terminal` 代码块头部自动挂载 **`▶ 运行`** 按钮：
+  - **单击直接运行**：自动对齐当前会话的项目根目录作为 `cwd`，在代码块下方实时流式展示 stdout/stderr、耗时、退出码，支持一键停止（进程树级终止 `taskkill /T /F`）、重跑与复制输出；
+  - **独立终端分流**：按住 **`Shift + 点击`**、右键选择「在独立终端运行」，或检测到会覆盖重启自身的命令（如 `.\build-hakimi.ps1`、`install-hakimi.bat`、`npm run build:win`）时，自动调用 Windows Terminal（`wt.exe`，无 `wt` 时自动回退系统 PowerShell/CMD 窗口）在独立窗口执行；
+  - Remote SSH 窗口自动隐藏并拦截，避免把远端 Linux 命令误跑在本机 Windows 上。
+- **Markdown 单波浪线修复**：自动禁用 `remark-gfm` 单波浪线删除线，防止数值范围或路径中的单个 `~` 被误渲染为删除线，保留标准 `~~删除线~~`。
 
 ---
 
@@ -110,7 +119,8 @@ npm run accounts -- remove your_email@gmail.com
 
 > [!IMPORTANT]
 > - 切号前如果检测到终端正在运行 `agy.exe` CLI，会自动拦截以防并发抢写系统凭据；请先退出 `agy` 后再重试。
-> - Remote SSH 远端窗口会自动隐藏并禁用本机切号入口。
+> - **防串号保护**：写入与切换严格以凭据内嵌邮箱为准，若检测到活跃会话与凭据槽错配或目标快照不匹配（`VAULT_IDENTITY_MISMATCH`），将主动告警并中止切换，避免误覆盖他人凭据。
+> - **Remote SSH 远端只读切号**：在 Remote SSH 窗口中支持直接选用本机 Windows 凭据管理器保险库中已保存的账号，经 SSH stdin 一次性安全写入远端并自动重启远端 `language_server` 原地重连（隐藏且拦截本地 Vault 变更操作，不影响本机 Windows 登录态）。
 
 ---
 

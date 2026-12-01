@@ -960,6 +960,13 @@ function invalidateLocalAccountCaches() {
   pendingQuotaForceRefreshHosts.add('local');
 }
 
+function invalidateRemoteAccountCaches(hostId) {
+  const key = normalizeQuotaHostKey(hostId || 'ssh');
+  remoteHostUserStatusCache.delete(key);
+  lastQuotaForceRefreshAtByHost.delete(key);
+  pendingQuotaForceRefreshHosts.add(key);
+}
+
 function pickTrimmedString(...values) {
   for (const v of values) {
     if (typeof v === 'string' && v.trim()) return v.trim();
@@ -1070,7 +1077,11 @@ async function fetchUserStatusFromHost(options = {}) {
       if (shouldForceQuota) {
         setBoundedMap(lastQuotaForceRefreshAtByHost, cacheKey, now, MAX_REMOTE_HOST_STATUS_CACHE);
       }
-      setBoundedMap(remoteHostUserStatusCache, cacheKey, { data: parsed, at: now }, MAX_REMOTE_HOST_STATUS_CACHE);
+      if (parsed && (parsed.email || parsed.status === 'identified')) {
+        setBoundedMap(remoteHostUserStatusCache, cacheKey, { data: parsed, at: now }, MAX_REMOTE_HOST_STATUS_CACHE);
+      } else {
+        remoteHostUserStatusCache.delete(cacheKey);
+      }
       return parsed;
     } catch {
       return cached?.data || null;
@@ -1088,8 +1099,13 @@ async function fetchUserStatusFromHost(options = {}) {
       setBoundedMap(lastQuotaForceRefreshAtByHost, 'local', now, MAX_REMOTE_HOST_STATUS_CACHE);
     }
     if (parsed && !options.agDir) {
-      cachedHostUserStatus = parsed;
-      cachedHostUserStatusAt = now;
+      if (parsed.email || parsed.status === 'identified') {
+        cachedHostUserStatus = parsed;
+        cachedHostUserStatusAt = now;
+      } else {
+        cachedHostUserStatus = null;
+        cachedHostUserStatusAt = 0;
+      }
     }
     return parsed;
   } catch {
@@ -1118,23 +1134,31 @@ async function collectTokenHistoryAsync(options = {}) {
         const currentAccountKey = remoteLive?.email || null;
         const currentCustom = resolveAccountCustomPlan(customSettingsAll, currentAccountKey);
         const effectivePlanStatus = resolveEffectivePlanStatus(remoteLive, currentCustom, {
-          cachedLivePlan: base?.rawPlanStatus || null,
+          cachedLivePlan: null,
           currentEmail: currentAccountKey
         });
         const compactModelConfigs = Array.isArray(remoteLive?.cascadeModelConfigs)
           ? remoteLive.cascadeModelConfigs.map(sanitizeCascadeModelConfig).filter(Boolean)
-          : (base.cascadeModelConfigs || []);
+          : [];
         return {
           ...base,
           cascadeModelConfigs: compactModelConfigs,
-          modelCapabilitiesById: remoteLive?.availableModelDetails || base.modelCapabilitiesById || null,
+          modelCapabilitiesById: remoteLive?.availableModelDetails || null,
           planStatus: effectivePlanStatus,
           rawPlanStatus: remoteLive,
           customPlanSettings: currentCustom
         };
       }
     } catch {}
-    return base;
+    const emptyRemotePlan = parseUserPlanStatus(null);
+    return {
+      ...base,
+      cascadeModelConfigs: [],
+      modelCapabilitiesById: null,
+      planStatus: emptyRemotePlan,
+      rawPlanStatus: emptyRemotePlan,
+      customPlanSettings: null
+    };
   }
   const hasPendingLocalQuotaRefresh = !options.agDir && pendingQuotaForceRefreshHosts.has('local');
   if (!options.force && !hasPendingLocalQuotaRefresh && !options.agDir && cachedTokenHistory && Date.now() - cachedTokenHistoryAt < TOKEN_HISTORY_CACHE_TTL_MS) {
@@ -1492,19 +1516,27 @@ async function collectTokenHistoryAsync(options = {}) {
   );
 
   // 8. 自动识别套餐与用户自定义设置合并（实际读取优先于自定义优先于未知）
-  let livePlanStatus = await fetchUserStatusFromHost(options);
+  const fetchedLivePlanStatus = await fetchUserStatusFromHost(options);
+  const liveFetchSucceeded = Boolean(fetchedLivePlanStatus);
+  const usedArchiveFallback = !liveFetchSucceeded && Boolean(archiveV2.planStatus);
+  let livePlanStatus = fetchedLivePlanStatus;
   if (!livePlanStatus) {
     livePlanStatus = archiveV2.planStatus || parseUserPlanStatus(null);
   }
 
   const customSettingsAll = loadCustomPlanSettings(agDir);
-  const currentAccountKey = livePlanStatus?.email || archiveV2.planStatus?.email || null;
+  const currentAccountKey = liveFetchSucceeded
+    ? (livePlanStatus?.email || null)
+    : (livePlanStatus?.email || archiveV2.planStatus?.email || null);
   const currentCustom = resolveAccountCustomPlan(customSettingsAll, currentAccountKey);
 
   const effectivePlanStatus = resolveEffectivePlanStatus(livePlanStatus, currentCustom, {
-    cachedLivePlan: archiveV2.planStatus,
+    cachedLivePlan: liveFetchSucceeded ? null : archiveV2.planStatus,
     currentEmail: currentAccountKey
   });
+  if (usedArchiveFallback && effectivePlanStatus && typeof effectivePlanStatus === 'object') {
+    effectivePlanStatus.isArchiveFallback = true;
+  }
 
   // 结合持久化逐请求账本与本次新解析的调用（仅统计 Token 与测速样本）
   if (newlyParsedCalls.length) {
@@ -1599,16 +1631,22 @@ async function collectTokenHistoryAsync(options = {}) {
 
   // 持久化保存到 v2 与 v1 归档（仅在数据变化或文件不存在时原子写入，减少高频磁盘 I/O）
   try {
-    const archiveSig = `${agDir}|${earliestDate}|${totalConversations}|${grandTotalTokens}|${totalSteps}|${effectivePlanStatus?.tierKey || ''}`;
+    const archiveSig = `${agDir}|${earliestDate}|${totalConversations}|${grandTotalTokens}|${totalSteps}|${effectivePlanStatus?.tierKey || ''}|${effectivePlanStatus?.tierName || ''}|${effectivePlanStatus?.email || ''}`;
     const shouldWriteArchive = options.agDir || archiveSig !== collectTokenHistoryAsync._lastArchiveSig || !fs.existsSync(archivePathV2) || !fs.existsSync(archivePathV1);
     if (shouldWriteArchive) {
       collectTokenHistoryAsync._lastArchiveSig = archiveSig;
+      const persistedPlanStatus = effectivePlanStatus && effectivePlanStatus.isArchiveFallback
+        ? { ...effectivePlanStatus }
+        : effectivePlanStatus;
+      if (persistedPlanStatus && persistedPlanStatus.isArchiveFallback) {
+        delete persistedPlanStatus.isArchiveFallback;
+      }
       const v2Payload = {
         version: '2.0.0',
         firstUseDate: earliestDate,
         updatedAt: out.updatedAt,
         maxConversations: totalConversations,
-        planStatus: effectivePlanStatus,
+        planStatus: persistedPlanStatus,
         dailyMapBySource: out.dailyMapBySource
       };
       safeWriteJsonSync(archivePathV2, v2Payload);
@@ -1675,6 +1713,7 @@ module.exports = {
   recordModelCalls,
   markConversationTurnCompleted,
   invalidateLocalAccountCaches,
+  invalidateRemoteAccountCaches,
   QUOTA_FORCE_REFRESH_MIN_INTERVAL_MS,
   flushPricingLedger,
   loadPricingLedger,
